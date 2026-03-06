@@ -1,0 +1,244 @@
+import psycopg2
+import datetime
+
+from telebot import TeleBot
+from telebot.types import Message, CallbackQuery
+from telebot.types import ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+from telebot.handler_backends import State, StatesGroup
+from telebot.storage import StateMemoryStorage
+from telebot.custom_filters import StateFilter
+from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+TOKEN = "8411740919:AAFYC3OAhW7cM2byNGnnzGxgwwbmrZJcImk"
+
+storage = StateMemoryStorage()
+bot = TeleBot(TOKEN, state_storage=storage)
+bot.add_custom_filter(StateFilter(bot))
+
+
+class DataBase:
+    def __init__(self, dbname, password, hostname='localhost', user='postgres'):
+        self.database = psycopg2.connect(
+            dbname=dbname,
+            password=password,
+            host=hostname,
+            user=user
+        )
+
+    def execute(self, sql, *args, commit: bool = False, fetchone: bool = False, fetchall: bool = False):
+        with self.database as db:
+            with db.cursor() as cursor:
+                cursor.execute(sql, args)
+
+                if commit:
+                    db.commit()
+
+                res = None
+                if fetchall:
+                    res = cursor.fetchall()
+                elif fetchone:
+                    res = cursor.fetchone()
+            return res
+
+    def create_table_users(self):
+        sql = '''create table if not exists users(
+            id serial primary key,
+            telegram_id bigint unique,
+            name varchar(150),
+            birth_year int
+        )'''
+        self.execute(sql, commit=True)
+
+    def create_table_orders(self):
+        sql = '''create table if not exists orders(
+            id serial primary key,
+            user_id bigint,
+            product varchar(150),
+            order_date date default current_date
+        )'''
+        self.execute(sql, commit=True)
+
+    def get_user(self, telegram_id):
+        sql = '''select * from users where telegram_id = %s'''
+        return self.execute(sql, telegram_id, fetchone=True)
+
+    def insert_telegram_id(self, telegram_id):
+        sql = '''insert into users(telegram_id) values (%s) on conflict (telegram_id) do nothing'''
+        self.execute(sql, telegram_id, commit=True)
+
+    def save_user(self, telegram_id, full_name, birth_year):
+        sql = '''update users set name = %s, birth_year = %s where telegram_id = %s'''
+        self.execute(sql, full_name, birth_year, telegram_id, commit=True)
+
+    def save_order(self, telegram_id, product):
+        sql = '''insert into orders(product, user_id) values (%s, %s)'''
+        self.execute(sql, product, telegram_id, commit=True)
+
+    def get_orders(self, telegram_id):
+        sql = '''select * from orders where user_id = %s'''
+        return self.execute(sql, telegram_id, fetchall=True)
+
+
+db = DataBase("dars6", "Otabek2215")
+
+
+def main_menu(man):
+    mak = ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
+    tug = KeyboardButton("Ro'yxatdan o'tish")
+    tug2 = KeyboardButton("Buyurtma berish")
+    tug3 = KeyboardButton("Profil")
+    if man == "roy":
+        mak.add(tug)
+    elif man == "main":
+        mak.add(tug2, tug3)
+    return mak
+
+
+def main_inline_menu(user_id):
+    mak = InlineKeyboardMarkup(row_width=1)
+    tug = InlineKeyboardButton("Burger", callback_data="order|burger")
+    tug2 = InlineKeyboardButton("Pizza", callback_data="order|pizza")
+    tug3 = InlineKeyboardButton("Cola", callback_data="order|cola")
+    tug4 = InlineKeyboardButton("Buyurtmalarim", callback_data=f"all_orders|{user_id}")
+
+    if user_id == None:
+        mak.add(tug, tug2, tug3)
+    else:
+        mak.add(tug4)
+    return mak
+
+
+class RegisterState(StatesGroup):
+    full_name = State()
+    birth_year = State()
+
+
+@bot.message_handler(commands=["start"], chat_types=["private"])
+def start(message: Message):
+    chat_id = message.chat.id
+    db.insert_telegram_id(chat_id)
+    user_data = db.get_user(chat_id)
+
+    if user_data and user_data[2] is None:  # Agar name maydoni bo'sh bo'lsa
+        bot.send_message(chat_id, "Assalomu alaykum!\n\nIltimos avval botdan to'liq ro'yxatdan o'ting!",
+                         reply_markup=main_menu("roy"))
+    else:
+        bot.send_message(chat_id, "Assalomu alaykum!\n\nAsosiy menyudasiz!", reply_markup=main_menu("main"))
+
+
+@bot.message_handler(func=lambda message: message.text == "Ro'yxatdan o'tish")
+def royxatdan_otish(message: Message):
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+    bot.set_state(user_id, RegisterState.full_name, chat_id)
+    bot.send_message(chat_id, "F.I.Sh ni kiriting:", reply_markup=ReplyKeyboardRemove())
+
+
+@bot.message_handler(state=RegisterState.full_name)
+def full_name(message: Message):
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+
+    with bot.retrieve_data(user_id, chat_id) as data:
+        data["full_name"] = message.text
+
+    bot.set_state(user_id, RegisterState.birth_year, chat_id)
+    bot.send_message(chat_id, "Tug'ilgan yilingizni kiriting:")
+
+
+@bot.message_handler(state=RegisterState.birth_year)
+def birth_year(message: Message):
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+
+    with bot.retrieve_data(user_id, chat_id) as data:
+        data["birth_year"] = message.text
+        birth_year_user = data.get("birth_year")
+        full_name_user = data.get("full_name")
+
+        # Yilni integer ga o'tkazish
+        try:
+            birth_year_user = int(birth_year_user)
+        except ValueError:
+            bot.send_message(chat_id, "Iltimos, to'g'ri yil kiriting (masalan: 1990)")
+            bot.set_state(user_id, RegisterState.birth_year, chat_id)
+            return
+
+        db.save_user(user_id, full_name_user, birth_year_user)
+
+    bot.delete_state(user_id, chat_id)
+    bot.send_message(chat_id, "Ro'yxatdan o'tdingiz!", reply_markup=main_menu("main"))
+
+
+@bot.message_handler(func=lambda message: message.text == "Profil", chat_types=["private"])
+def send_info_profile(message: Message):
+    user_id = message.from_user.id
+    user_data = db.get_user(user_id)
+
+    if user_data:
+        ism = user_data[2]
+        yosh = user_data[3]
+        orders = db.get_orders(user_id)
+        son = len(orders) if orders else 0
+
+        bot.send_message(user_id,
+                         f"Sizning ma'lumotlaringiz!\n\nIsmingiz: {ism}\nTug'ilgan yilingiz: {yosh}\nBuyurtmalaringiz soni: {son} ta",
+                         reply_markup=main_inline_menu(user_id))
+    else:
+        bot.send_message(user_id, "Siz hali ro'yxatdan o'tmagansiz!", reply_markup=main_menu("roy"))
+
+
+@bot.message_handler(func=lambda message: message.text == "Buyurtma berish", chat_types=["private"])
+def send_order_info(message: Message):
+    chat_id = message.chat.id
+    bot.send_message(chat_id, "Marhamat kerakli mahsulotlardan birini tanlang:", reply_markup=main_inline_menu(None))
+
+
+@bot.callback_query_handler(func=lambda call: True)
+def handle_callback(call: CallbackQuery):
+    chat_id = call.message.chat.id
+    data = call.data
+
+    try:
+        if data.startswith("order|"):
+            # Buyurtma berish
+            parts = data.split("|")
+            if len(parts) == 2:
+                product = parts[1].title()
+                db.save_order(chat_id, product)
+                bot.answer_callback_query(call.id, f"Buyurtmangiz qabul qilindi: {product}")
+                bot.delete_message(chat_id, call.message.message_id)
+                bot.send_message(chat_id, f"Buyurtmangiz qabul qilindi!\nBuyurtma: {product}",
+                                 reply_markup=main_menu("main"))
+            else:
+                bot.answer_callback_query(call.id, "Xatolik yuz berdi", show_alert=True)
+
+        elif data.startswith("all_orders|"):
+            # Buyurtmalar tarixini ko'rish
+            parts = data.split("|")
+            if len(parts) == 2:
+                user_id = int(parts[1])
+                orders = db.get_orders(user_id)
+
+                if orders:
+                    text = "Sizning buyurtmalaringiz:\n\n"
+                    for i, order in enumerate(orders, 1):
+                        text += f"{i}. {order[2]} - {order[3]}\n"
+                else:
+                    text = "Siz hali buyurtma bermagansiz!"
+
+                bot.answer_callback_query(call.id)
+                bot.send_message(chat_id, text, reply_markup=main_menu("main"))
+            else:
+                bot.answer_callback_query(call.id, "Xatolik yuz berdi", show_alert=True)
+
+    except Exception as e:
+        print(f"Xatolik: {e}")
+        bot.answer_callback_query(call.id, "Xatolik yuz berdi", show_alert=True)
+
+
+if __name__ == '__main__':
+    db.create_table_users()
+    db.create_table_orders()  # "orsers" ni "orders" ga o'zgartirdim
+    print("Bot ishga tushdi!!!")
+    bot.infinity_polling()
